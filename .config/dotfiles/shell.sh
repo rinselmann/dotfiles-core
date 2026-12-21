@@ -5,6 +5,16 @@
 
 unalias dotfiles dotfiles-install dotfiles-core-update 2>/dev/null
 
+# The machine class that `dotfiles-install --class NAME` saved, for the Brewfile and anything else
+# that runs from this shell, such as `brew bundle cleanup`.
+_dotfiles_load_class() {
+    if [ -r "$HOME/.config/dotfiles/machine-class" ]; then
+        DOTFILES_MACHINE_CLASS=$(cat "$HOME/.config/dotfiles/machine-class")
+        export DOTFILES_MACHINE_CLASS
+    fi
+}
+_dotfiles_load_class
+
 dotfiles() {
     if [ "$1" = pull ]; then
         shift
@@ -16,10 +26,15 @@ dotfiles() {
     git --git-dir="$HOME/.dotfiles.git/" --work-tree="$HOME" "$@"
 }
 
-# Runs the latest installer from the repo, so an update can change the installer itself.
+# Runs the latest installer from the repo, so an update can change the installer itself. Then
+# reloads the machine class, which `--class` may have changed.
 dotfiles-install() {
+    local rc
     git --git-dir="$HOME/.dotfiles.git" fetch -q origin main &&
         bash <(git --git-dir="$HOME/.dotfiles.git" show FETCH_HEAD:.config/dotfiles/install) "$@"
+    rc=$?
+    _dotfiles_load_class
+    return $rc
 }
 
 # Merges dotfiles-core (default: main) into this machine's dotfiles repo, then tests the result.
