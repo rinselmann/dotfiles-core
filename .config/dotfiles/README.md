@@ -13,7 +13,7 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
   - writes the generated and linked files below
   - runs the repo's hooks, then lists what is left to do by hand
 
-  `--check` reports drift and changes nothing.
+  `--check` reports drift and changes nothing. `--class NAME` sets the [machine class](#machine-class).
 
 ## Shell functions
 
@@ -24,7 +24,8 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
 ```
 
 - `dotfiles …` runs git on the bare repo. `dotfiles pull` runs `dotfiles-install` instead, because with sparse checkout a plain pull silently overwrites an untracked file that an incoming commit adds.
-- `dotfiles-install [--check]` fetches `origin/main` and runs the installer from it, so an update can change the installer itself.
+- `dotfiles-install [--check] [--class NAME]` fetches `origin/main` and runs the installer from it, so an update can change the installer itself.
+- Sourcing `shell.sh` exports `DOTFILES_MACHINE_CLASS` from `~/.config/dotfiles/machine-class`, and `dotfiles-install` reloads it after it runs.
 - `dotfiles-core-update [ref]` merges dotfiles-core (default `main`) into the repo, then runs `test`. It doesn't push.
 
 ## What a dotfiles repo provides
@@ -44,11 +45,38 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
 - `~/.claude/settings.json` is `.claude/settings.base.json` deep-merged with `settings.<os>.json`. Don't edit it in place: edit a layer and run `dotfiles-install`. `--check` shows when Claude has rewritten it.
 - `~/.config/git/os.gitconfig` links to `~/.config/git/<os>.gitconfig` when that file exists.
 
+## Machine class
+
+A machine can have a class, an arbitrary name such as `work` or `personal`, so that one repo can serve different kinds of machine. Set it once:
+
+```
+dotfiles-install --class work
+```
+
+The installer saves it in `~/.config/dotfiles/machine-class` (untracked, so local to the machine), and later runs use it without the flag. It takes the class from `--class`, else that file, else `$DOTFILES_MACHINE_CLASS`. A class is letters, digits, `-` and `_`. With no class, the variable is empty. To change it, run `--class` again; to remove it, delete the file.
+
+The installer exports it as `DOTFILES_MACHINE_CLASS` to the hooks, and `shell.sh` exports it in every shell.
+
+A `Brewfile` can't use that variable: Homebrew drops every environment variable that doesn't start with `HOMEBREW_` before it reads one. Read the file instead, which also works when `brew bundle` is run by hand:
+
+```ruby
+class_file = File.expand_path("~/.config/dotfiles/machine-class")
+machine_class = File.exist?(class_file) ? File.read(class_file).strip : ""
+
+case machine_class
+when "work" then cask "slack"
+when "personal" then cask "steam"
+end
+```
+
+`--check --class NAME` reports drift when the saved class differs from `NAME`.
+
 ## Hooks
 
 Hooks are the place for anything one repo needs that the others don't, such as a tool built from source or links into another project. The installer sources `hooks/common/*.sh` and then `hooks/<os>/*.sh`, in name order (so name them `10-…`, `20-…`). They run after software and generated files, with `--check` too. A hook can use:
 
 - `$os`, `$check` (1 under `--check`), `$skip_software` (1 in tests) and `$conf` (`~/.config/dotfiles`)
+- `$DOTFILES_MACHINE_CLASS`, the [machine class](#machine-class), empty if there is none
 - `changed "msg"` to record a change, `report "msg"` to record drift under `--check`, and `todo+=("msg")` to add a by-hand step
 - `link TARGET PATH`, which links or reports drift
 - `dotfiles …`
@@ -140,5 +168,6 @@ The test runs in throwaway home folders, once for each OS the repo has a sparse 
 - `settings.json` is the merge of its layers
 - a rerun changes nothing
 - `--check` reports no drift
+- `--class` saves the machine class, a rerun keeps it, `--check` reports a different one, and an invalid one is refused
 
 On macOS it uses `/bin/bash` (3.2), as on a new Mac.

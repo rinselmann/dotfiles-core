@@ -8,8 +8,8 @@
 #
 # For each OS the repo has a sparse list for, with software installs skipped, it checks that:
 # a fresh install checks out exactly the selected files and moves an untracked file in the way
-# aside, settings.json is the merge of its layers, a rerun changes nothing, and --check reports
-# no drift. On macOS the installer runs under /bin/bash (3.2), like on a new Mac.
+# aside, settings.json is the merge of its layers, a rerun changes nothing, --check reports
+# no drift, and --class saves the machine class, which later runs keep. On macOS the installer runs under /bin/bash (3.2), like on a new Mac.
 set -euo pipefail
 
 git_dir=$HOME/.dotfiles.git
@@ -135,6 +135,42 @@ for os in $oses; do
         pass "--check reports no drift"
     else
         fail "--check reports no drift"; sed 's/^/        /' "$tmp/check"
+    fi
+
+    class_file=$home/.config/dotfiles/machine-class
+    saved_class() { cat "$class_file" 2>/dev/null || true; }
+    if run_installer "$home" "$os" --class work > "$tmp/class1" 2>&1 && [[ $(saved_class) == work ]]; then
+        pass "--class work saves the class"
+    else
+        fail "--class work saves the class"; sed 's/^/        /' "$tmp/class1"
+    fi
+
+    if run_installer "$home" "$os" > "$tmp/class2" 2>&1 && grep -q "Done: already up to date." "$tmp/class2" &&
+        [[ $(saved_class) == work ]]; then
+        pass "a rerun without --class keeps the class"
+    else
+        fail "a rerun without --class keeps the class"; sed 's/^/        /' "$tmp/class2"
+    fi
+
+    if run_installer "$home" "$os" --check > "$tmp/class-check" 2>&1 && grep -qx "no drift" "$tmp/class-check" &&
+        ! run_installer "$home" "$os" --check --class personal > "$tmp/class-check2" 2>&1 &&
+        [[ $(saved_class) == work ]]; then
+        pass "--check accepts the saved class and reports a different --class without saving it"
+    else
+        fail "--check accepts the saved class and reports a different --class without saving it"
+        sed 's/^/        /' "$tmp/class-check" "$tmp/class-check2"
+    fi
+
+    if run_installer "$home" "$os" --class=personal > "$tmp/class3" 2>&1 && [[ $(saved_class) == personal ]]; then
+        pass "--class=personal changes the class"
+    else
+        fail "--class=personal changes the class"; sed 's/^/        /' "$tmp/class3"
+    fi
+
+    if ! run_installer "$home" "$os" --class 'a b' > "$tmp/class4" 2>&1 && [[ $(saved_class) == personal ]]; then
+        pass "an invalid class is refused"
+    else
+        fail "an invalid class is refused"; sed 's/^/        /' "$tmp/class4"
     fi
 done
 

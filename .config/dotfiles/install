@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # dotfiles-core installer: set up or update this machine from its dotfiles repo. Safe to rerun.
-# --check reports drift and changes nothing. See ~/.config/dotfiles/README.md.
+# See ~/.config/dotfiles/README.md.
+#
+#   install [--check] [--class NAME]
+#
+#   --check        report drift and change nothing
+#   --class NAME   set this machine's class (such as work or personal), saved in
+#                  ~/.config/dotfiles/machine-class so later runs don't need the flag
 #
 # Environment overrides:
 #   DOTFILES_REPO           repo to clone or follow (default: the bare repo's origin)
 #   DOTFILES_GIT_DIR        bare repo (default: ~/.dotfiles.git)
 #   DOTFILES_OS             macos or linux (default: from uname)
 #   DOTFILES_SKIP_SOFTWARE  1 skips Homebrew, apt and Claude plugins (used by the tests)
+#   DOTFILES_MACHINE_CLASS  machine class to use when neither --class nor a saved class gives one
 #
 # Written for bash 3.2, the only bash on a new Mac: no mapfile, no associative arrays, and no
 # "${array[@]}" on an array that may be empty.
@@ -17,8 +24,18 @@ conf=$HOME/.config/dotfiles
 skip_software=${DOTFILES_SKIP_SOFTWARE:-0}
 nvm_version=v0.40.1
 
+usage() { echo "usage: install [--check] [--class NAME]" >&2; exit 2; }
+
 check=0
-[[ ${1:-} == --check ]] && check=1
+class_arg=""
+while (($#)); do
+    case $1 in
+        --check) check=1; shift ;;
+        --class) (($# >= 2)) || usage; class_arg=$2; shift 2 ;;
+        --class=*) class_arg=${1#--class=}; shift ;;
+        *) usage ;;
+    esac
+done
 
 case ${DOTFILES_OS:-$(uname -s)} in
     Darwin | macos) os=macos ;;
@@ -36,6 +53,10 @@ backup_dir=""
 
 changed() { changes+=("$1"); echo "  $1"; }
 report() { echo "drift: $1"; drift=1; }
+
+valid_class() { [[ $1 =~ ^[A-Za-z0-9_-]+$ ]]; }
+[[ -z $class_arg ]] || valid_class "$class_arg" \
+    || die "invalid --class '$class_arg': use letters, digits, - and _ only"
 
 # --- Repo and work tree ---------------------------------------------------------
 
@@ -236,9 +257,31 @@ generated_files() {
     return 0
 }
 
+# --- Machine class ---------------------------------------------------------------
+
+# The machine's class (such as work or personal) is --class, else the saved
+# ~/.config/dotfiles/machine-class, else $DOTFILES_MACHINE_CLASS. It is saved when it changes, and
+# exported as DOTFILES_MACHINE_CLASS for the Brewfile and the hooks. No class is fine: it is empty.
+machine_class() {
+    local file=$conf/machine-class saved="" class
+    [[ -f $file ]] && saved=$(cat "$file")
+    class=${class_arg:-${saved:-${DOTFILES_MACHINE_CLASS:-}}}
+    if [[ -n $class && $class != "$saved" ]]; then
+        valid_class "$class" || die "invalid machine class '$class': use letters, digits, - and _ only"
+        if ((check)); then
+            report "machine class is '${saved:-none}', not '$class'"
+        else
+            mkdir -p "$conf"
+            echo "$class" > "$file"
+            changed "machine class set to $class"
+        fi
+    fi
+    export DOTFILES_MACHINE_CLASS=$class
+}
+
 # The config repo's own steps: .config/dotfiles/hooks/common/*.sh, then hooks/<os>/*.sh, in name
-# order. Sourced here, so they can use $os, $check, $skip_software, $conf, changed, report, todo,
-# link and dotfiles. They also run with --check, where they must only report.
+# order. Sourced here, so they can use $os, $check, $skip_software, $conf,
+# $DOTFILES_MACHINE_CLASS, changed, report, todo, link and dotfiles. They also run with --check, where they must only report.
 run_hooks() {
     local hook
     for hook in "$conf"/hooks/common/*.sh "$conf"/hooks/"$os"/*.sh; do
@@ -254,6 +297,7 @@ if ((check)); then
     require_os_support HEAD
     [[ $(sparse_patterns HEAD) == "$(cat "$git_dir/info/sparse-checkout" 2>/dev/null)" ]] \
         || report "sparse-checkout patterns differ from sparse/common + sparse/$os"
+    machine_class
     generated_files
     run_hooks
     ((drift)) && exit 1
@@ -262,6 +306,7 @@ if ((check)); then
 fi
 
 sync_repo
+machine_class
 if [[ $skip_software != 1 ]]; then
     echo "Installing software"
     "software_$os"
