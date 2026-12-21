@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Tests the dotfiles-core installer against a config repo, in throwaway home folders.
+#
+#   test [--git-dir DIR] [--ref REF]   a config repo (default: ~/.dotfiles.git at HEAD), with the
+#                                      installer from that same ref
+#   test --fixture DIR                 a directory of files committed as a config repo, with the
+#                                      installer next to this script
+#
+# For each OS the repo has a sparse list for, with software installs skipped, it checks that:
+# a fresh install checks out exactly the selected files and moves an untracked file in the way
+# aside, settings.json is the merge of its layers, a rerun changes nothing, and --check reports
+# no drift. On macOS the installer runs under /bin/bash (3.2), like on a new Mac.
+set -euo pipefail
+
+git_dir=$HOME/.dotfiles.git
+ref=HEAD
+fixture=""
+while (($#)); do
+    case $1 in
+        --git-dir) git_dir=$2; shift 2 ;;
+        --ref) ref=$2; shift 2 ;;
+        --fixture) fixture=$2; shift 2 ;;
+        *) echo "usage: test [--git-dir DIR] [--ref REF] | --fixture DIR" >&2; exit 2 ;;
+    esac
+done
+
+installer_bash=bash
+[[ $(uname -s) == Darwin ]] && installer_bash=/bin/bash
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+remote=$tmp/remote.git
+installer=$tmp/install
+g() { git -c user.name=dotfiles-test -c user.email=dotfiles-test@example.invalid "$@"; }
+
+if [[ -n $fixture ]]; then
+    mkdir "$tmp/fixture"
+    cp -R "$fixture/." "$tmp/fixture/"
+    g -C "$tmp/fixture" init -q -b main
+    g -C "$tmp/fixture" add -A
+    g -C "$tmp/fixture" commit -q -m fixture
+    git clone -q --bare "$tmp/fixture" "$remote"
+    cp "$(dirname "$0")/install" "$installer"
+else
+    sha=$(git --git-dir="$git_dir" rev-parse --verify "$ref^{commit}")
+    git clone -q --bare --no-tags "$git_dir" "$remote"
+    git --git-dir="$remote" update-ref refs/heads/main "$sha"
+    git --git-dir="$remote" symbolic-ref HEAD refs/heads/main
+    git --git-dir="$remote" show "$sha:.config/dotfiles/install" > "$installer"
+fi
+
+failures=0
+pass() { echo "  ok    $1"; }
+fail() { echo "  FAIL  $1"; failures=$((failures + 1)); }
+
+# Same matching as the installer: patterns are "/file" or "/dir/".
+selected() {
+    local os=$1 path pattern
+    local -a patterns=()
+    while IFS= read -r pattern; do
+        [[ -n $pattern ]] && patterns+=("${pattern#/}")
+    done < <(git --git-dir="$remote" show main:.config/dotfiles/sparse/common "main:.config/dotfiles/sparse/$os")
+    while IFS= read -r path; do
+        for pattern in "${patterns[@]}"; do
+            if [[ $pattern == */ && $path == "$pattern"* ]] || [[ $path == "$pattern" ]]; then
+                echo "$path"
+                break
+            fi
+        done
+    done < <(git --git-dir="$remote" ls-tree -r --name-only main)
+}
+
+run_installer() {
+    local home=$1 os=$2
+    shift 2
+    HOME=$home DOTFILES_OS=$os DOTFILES_SKIP_SOFTWARE=1 DOTFILES_REPO="file://$remote" \
+        "$installer_bash" "$installer" "$@"
+}
+
+oses=$(git --git-dir="$remote" ls-tree --name-only main .config/dotfiles/sparse/ | sed 's|.*/||' | grep -vx common || true)
+[[ -n $oses ]] || { echo "no sparse lists besides common in the repo under test" >&2; exit 1; }
+
+for os in $oses; do
+    echo "$os:"
+    home=$tmp/home-$os
+    mkdir -p "$home"
+    selected "$os" > "$tmp/selected-$os"
+    git --git-dir="$remote" ls-tree -r --name-only main > "$tmp/all"
+
+    # An untracked file where the first selected file goes, with different content.
+    in_the_way=$(head -n 1 "$tmp/selected-$os")
+    mkdir -p "$(dirname "$home/$in_the_way")"
+    echo "untracked file in the way" > "$home/$in_the_way"
+
+    if run_installer "$home" "$os" > "$tmp/run1" 2>&1; then
+        pass "fresh install"
+    else
+        fail "fresh install"; sed 's/^/        /' "$tmp/run1"; continue
+    fi
+
+    if ls "$home"/.dotfiles-backup/*/"$in_the_way" >/dev/null 2>&1 &&
+        git --git-dir="$remote" show "main:$in_the_way" | cmp -s - "$home/$in_the_way"; then
+        pass "untracked ~/$in_the_way moved to ~/.dotfiles-backup and replaced"
+    else
+        fail "untracked ~/$in_the_way moved to ~/.dotfiles-backup and replaced"
+    fi
+
+    missing=0 extra=0
+    while IFS= read -r path; do
+        if grep -qxF -- "$path" "$tmp/selected-$os"; then
+            [[ -e $home/$path ]] || { echo "        missing: $path"; missing=$((missing + 1)); }
+        else
+            [[ -e $home/$path ]] && { echo "        not selected but checked out: $path"; extra=$((extra + 1)); }
+        fi
+    done < "$tmp/all"
+    if ((missing + extra == 0)); then pass "checked out exactly the $(wc -l < "$tmp/selected-$os" | tr -d ' ') selected files"; else fail "checked-out files match sparse/common + sparse/$os"; fi
+
+    base=$home/.claude/settings.base.json layer=$home/.claude/settings.$os.json
+    if [[ -f $base ]]; then
+        if [[ -f $layer ]]; then want=$(jq -S -s '.[0] * .[1]' "$base" "$layer"); else want=$(jq -S . "$base"); fi
+        if [[ -f $home/.claude/settings.json && $(jq -S . "$home/.claude/settings.json") == "$want" ]]; then
+            pass "settings.json is the merge of its layers"
+        else
+            fail "settings.json is the merge of its layers"
+        fi
+    fi
+
+    if run_installer "$home" "$os" > "$tmp/run2" 2>&1 && grep -q "Done: already up to date." "$tmp/run2"; then
+        pass "rerun changes nothing"
+    else
+        fail "rerun changes nothing"; sed 's/^/        /' "$tmp/run2"
+    fi
+
+    if run_installer "$home" "$os" --check > "$tmp/check" 2>&1 && grep -qx "no drift" "$tmp/check"; then
+        pass "--check reports no drift"
+    else
+        fail "--check reports no drift"; sed 's/^/        /' "$tmp/check"
+    fi
+done
+
+if ((failures)); then
+    echo "$failures check(s) failed"
+    exit 1
+fi
+echo "all checks passed"

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# dotfiles-core installer: set up or update this machine from its dotfiles repo. Safe to rerun.
+# --check reports drift and changes nothing. See ~/.config/dotfiles/README.md.
+#
+# Environment overrides:
+#   DOTFILES_REPO           repo to clone or follow (default: the bare repo's origin)
+#   DOTFILES_GIT_DIR        bare repo (default: ~/.dotfiles.git)
+#   DOTFILES_OS             macos or linux (default: from uname)
+#   DOTFILES_SKIP_SOFTWARE  1 skips Homebrew, apt and Claude plugins (used by the tests)
+#
+# Written for bash 3.2, the only bash on a new Mac: no mapfile, no associative arrays, and no
+# "${array[@]}" on an array that may be empty.
+set -euo pipefail
+
+git_dir=${DOTFILES_GIT_DIR:-$HOME/.dotfiles.git}
+conf=$HOME/.config/dotfiles
+skip_software=${DOTFILES_SKIP_SOFTWARE:-0}
+nvm_version=v0.40.1
+
+check=0
+[[ ${1:-} == --check ]] && check=1
+
+case ${DOTFILES_OS:-$(uname -s)} in
+    Darwin | macos) os=macos ;;
+    Linux | linux) os=linux ;;
+    *) echo "unsupported OS: ${DOTFILES_OS:-$(uname -s)}" >&2; exit 1 ;;
+esac
+
+dotfiles() { git --git-dir="$git_dir" --work-tree="$HOME" "$@"; }
+die() { echo "dotfiles: $*" >&2; exit 1; }
+
+changes=()
+todo=()
+drift=0
+backup_dir=""
+
+changed() { changes+=("$1"); echo "  $1"; }
+report() { echo "drift: $1"; drift=1; }
+
+# --- Repo and work tree ---------------------------------------------------------
+
+move_aside() {
+    local path=$1
+    [[ -n $backup_dir ]] || backup_dir=$HOME/.dotfiles-backup/$(date +%Y%m%d%H%M%S)
+    mkdir -p "$backup_dir/$(dirname "$path")"
+    mv "$HOME/$path" "$backup_dir/$path"
+    changed "moved ~/$path to $backup_dir/"
+}
+
+# Call directly, not in $(...), so that die stops the installer.
+require_os_support() {
+    dotfiles cat-file -e "$1:.config/dotfiles/sparse/$os" 2>/dev/null \
+        || die "this repo has no .config/dotfiles/sparse/$os, so it doesn't support $os"
+}
+
+sparse_patterns() {
+    dotfiles show "$1:.config/dotfiles/sparse/common" "$1:.config/dotfiles/sparse/$os"
+}
+
+# Paths in commit $1 that the sparse patterns select. Patterns are "/file" or "/dir/" only.
+selected_paths() {
+    local commit=$1 path pattern
+    local -a patterns=()
+    while IFS= read -r pattern; do
+        [[ -n $pattern ]] && patterns+=("$pattern")
+    done < <(sparse_patterns "$commit")
+    while IFS= read -r path; do
+        for pattern in "${patterns[@]}"; do
+            pattern=${pattern#/}
+            if [[ $pattern == */ && $path == "$pattern"* ]] || [[ $path == "$pattern" ]]; then
+                echo "$path"
+                break
+            fi
+        done
+    done < <(dotfiles ls-tree -r --name-only "$commit")
+}
+
+# With sparse checkout on, git overwrites an untracked file in the way instead of refusing, so move
+# every untracked file that commit $1 would replace with different content.
+move_untracked_in_the_way() {
+    local commit=$1 path
+    while IFS= read -r path; do
+        [[ -e $HOME/$path || -L $HOME/$path ]] || continue
+        [[ -f $git_dir/index && -n $(cd "$HOME" && dotfiles ls-files -- "$path") ]] && continue
+        dotfiles show "$commit:$path" | cmp -s - "$HOME/$path" && continue
+        move_aside "$path"
+    done < <(selected_paths "$commit")
+}
+
+update_work_tree() {
+    (cd "$HOME" && dotfiles "$@") || die "git $1 failed; resolve the above and rerun"
+}
+
+# Written directly rather than with `sparse-checkout set --no-cone`, which needs git 2.35.
+set_sparse() {
+    local wanted=$1 pattern_file=$git_dir/info/sparse-checkout
+    [[ $wanted == "$(cat "$pattern_file" 2>/dev/null)" && $(dotfiles config --bool core.sparseCheckout) == true ]] && return 0
+    mkdir -p "$(dirname "$pattern_file")"
+    echo "$wanted" > "$pattern_file"
+    dotfiles config core.sparseCheckout true
+    dotfiles config core.sparseCheckoutCone false
+    changed "sparse checkout set to common + $os"
+}
+
+sync_repo() {
+    echo "Updating dotfiles"
+    local repo=${DOTFILES_REPO:-}
+    [[ -n $repo || ! -d $git_dir ]] || repo=$(dotfiles remote get-url origin 2>/dev/null || true)
+    [[ -n $repo ]] || die "no repo to follow: clone it into $git_dir first (see the README), or set DOTFILES_REPO"
+    [[ -d $git_dir ]] || { git clone -q --bare "$repo" "$git_dir"; changed "cloned $repo"; }
+    [[ $(dotfiles remote get-url origin 2>/dev/null) == "$repo" ]] || {
+        dotfiles remote set-url origin "$repo" 2>/dev/null || dotfiles remote add origin "$repo"
+        changed "origin set to $repo"
+    }
+    dotfiles fetch -q origin main
+    require_os_support FETCH_HEAD
+    set_sparse "$(sparse_patterns FETCH_HEAD)"
+    local before
+    before=$(dotfiles rev-parse -q --verify HEAD || true)
+    move_untracked_in_the_way FETCH_HEAD
+    if [[ ! -f $git_dir/index ]]; then
+        dotfiles update-ref refs/heads/main FETCH_HEAD
+        dotfiles symbolic-ref HEAD refs/heads/main
+        update_work_tree checkout -q
+        changed "checked out $(dotfiles rev-parse --short HEAD)"
+    else
+        update_work_tree merge -q --ff-only FETCH_HEAD
+        [[ $(dotfiles rev-parse HEAD) == "$before" ]] || changed "updated to $(dotfiles rev-parse --short HEAD)"
+    fi
+    (cd "$HOME" && dotfiles sparse-checkout reapply)
+}
+
+# --- Software -------------------------------------------------------------------
+
+activate_brew() {
+    [[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
+    [[ -x /usr/local/bin/brew ]] && eval "$(/usr/local/bin/brew shellenv)"
+    return 0
+}
+
+software_macos() {
+    activate_brew
+    if ! command -v brew >/dev/null; then
+        sudo -v  # the non-interactive installer still needs a sudo session
+        NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        activate_brew
+        changed "installed Homebrew"
+    fi
+    if [[ ! -s $HOME/.nvm/nvm.sh ]]; then
+        curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$nvm_version/install.sh" | bash
+        changed "installed nvm"
+    fi
+    [[ -f $HOME/Brewfile ]] && brew bundle install --force --file "$HOME/Brewfile"
+    return 0
+}
+
+# jq (which this installer needs) plus the packages in .config/dotfiles/apt-packages, one per line.
+software_linux() {
+    local pkg rest
+    local -a wanted=(jq) missing=()
+    if [[ -f $conf/apt-packages ]]; then
+        while read -r pkg rest; do
+            [[ -z $pkg || $pkg == \#* ]] || wanted+=("$pkg")
+        done < "$conf/apt-packages"
+    fi
+    for pkg in "${wanted[@]}"; do
+        dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+    done
+    if ((${#missing[@]})); then
+        sudo apt-get install -y -qq "${missing[@]}" >/dev/null
+        changed "installed ${missing[*]}"
+    fi
+}
+
+# .config/dotfiles/claude-plugins.<os>: tab-separated marketplace, source, plugin.
+claude_plugins() {
+    local file=$conf/claude-plugins.$os marketplace source plugin
+    [[ -f $file ]] || return 0
+    if ! command -v claude >/dev/null; then
+        todo+=("install Claude Code (https://docs.claude.com/en/docs/claude-code/setup), then dotfiles-install again for its plugins")
+        return 0
+    fi
+    while IFS=$'\t' read -r marketplace source plugin; do
+        [[ -z $marketplace || $marketplace == \#* ]] && continue
+        if ! claude plugin marketplace list 2>/dev/null | grep -qF "❯ $marketplace"; then
+            claude plugin marketplace add "$source" >/dev/null
+            changed "added Claude marketplace $marketplace"
+        fi
+        if ! claude plugin list 2>/dev/null | grep -qF "❯ $plugin@$marketplace"; then
+            claude plugin install "$plugin@$marketplace" >/dev/null
+            changed "installed Claude plugin $plugin@$marketplace"
+        fi
+    done < "$file"
+}
+
+# --- Generated and linked files ------------------------------------------------------
+
+link() {
+    local target=$1 path=$2
+    [[ -L $path && $(readlink "$path") == "$target" ]] && return 0
+    if ((check)); then report "$path is not a link to $target"; return 0; fi
+    if [[ -e $path && ! -L $path ]] && ! cmp -s "$target" "$path"; then
+        mv "$path" "$path.pre-dotfiles.$(date +%Y%m%d%H%M%S)"
+    fi
+    mkdir -p "$(dirname "$path")"
+    ln -sfn "$target" "$path"
+    changed "linked $path"
+}
+
+# ~/.claude/settings.json = settings.base.json deep-merged with settings.<os>.json, if that exists.
+claude_settings() {
+    local base=$HOME/.claude/settings.base.json layer=$HOME/.claude/settings.$os.json
+    local live=$HOME/.claude/settings.json generated layers=settings.base.json
+    [[ -f $base ]] || return 0
+    if [[ -f $layer ]]; then
+        generated=$(jq -S -s '.[0] * .[1]' "$base" "$layer")
+        layers+=" + settings.$os.json"
+    else
+        generated=$(jq -S . "$base")
+    fi
+    [[ -f $live && $(jq -S . "$live") == "$generated" ]] && return 0
+    if ((check)); then
+        report "$live differs from $layers; copy the change into a layer, then run dotfiles-install"
+        diff <(jq -S . "$live" 2>/dev/null) <(echo "$generated") || true
+        return 0
+    fi
+    [[ -f $live ]] && cp "$live" "$live.pre-dotfiles.$(date +%Y%m%d%H%M%S)"
+    mkdir -p "$HOME/.claude"
+    echo "$generated" > "$live"
+    changed "wrote $live"
+}
+
+generated_files() {
+    claude_settings
+    [[ -f $HOME/.config/git/$os.gitconfig ]] && link "$HOME/.config/git/$os.gitconfig" "$HOME/.config/git/os.gitconfig"
+    return 0
+}
+
+# The config repo's own steps: .config/dotfiles/hooks/common/*.sh, then hooks/<os>/*.sh, in name
+# order. Sourced here, so they can use $os, $check, $skip_software, $conf, changed, report, todo,
+# link and dotfiles. They also run with --check, where they must only report.
+run_hooks() {
+    local hook
+    for hook in "$conf"/hooks/common/*.sh "$conf"/hooks/"$os"/*.sh; do
+        [[ -f $hook ]] || continue
+        # shellcheck source=/dev/null
+        . "$hook"
+    done
+}
+
+# --- Main -----------------------------------------------------------------------
+
+if ((check)); then
+    require_os_support HEAD
+    [[ $(sparse_patterns HEAD) == "$(cat "$git_dir/info/sparse-checkout" 2>/dev/null)" ]] \
+        || report "sparse-checkout patterns differ from sparse/common + sparse/$os"
+    generated_files
+    run_hooks
+    ((drift)) && exit 1
+    echo "no drift"
+    exit 0
+fi
+
+sync_repo
+if [[ $skip_software != 1 ]]; then
+    echo "Installing software"
+    "software_$os"
+    claude_plugins
+fi
+echo "Writing generated files"
+generated_files
+run_hooks
+
+echo
+((${#changes[@]})) && echo "Done: ${#changes[@]} change(s) above." || echo "Done: already up to date."
+[[ -n $backup_dir ]] && echo "Files that were in the way are in $backup_dir"
+if ((${#todo[@]})); then
+    echo "Still to do by hand:"
+    printf '  - %s\n' "${todo[@]}"
+fi
+echo "Logins are manual: claude, gh auth login."
