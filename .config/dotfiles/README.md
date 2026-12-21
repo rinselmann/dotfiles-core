@@ -55,10 +55,15 @@ dotfiles-install --class work
 
 The installer saves it in `~/.config/dotfiles/machine-class` (untracked, so local to the machine), and later runs use it without the flag. It takes the class from `--class`, else that file, else `$DOTFILES_MACHINE_CLASS`. A class is letters, digits, `-` and `_`. With no class, the variable is empty. To change it, run `--class` again; to remove it, delete the file.
 
-The installer exports it as `DOTFILES_MACHINE_CLASS` to `brew bundle` and the hooks, and `shell.sh` exports it in every shell, so a `Brewfile` can switch on it, even when `brew bundle` is run by hand:
+The installer exports it as `DOTFILES_MACHINE_CLASS` to the hooks, and `shell.sh` exports it in every shell.
+
+A `Brewfile` can't use that variable: Homebrew drops every environment variable that doesn't start with `HOMEBREW_` before it reads one. Read the file instead, which also works when `brew bundle` is run by hand:
 
 ```ruby
-case ENV.fetch("DOTFILES_MACHINE_CLASS", "")
+class_file = File.expand_path("~/.config/dotfiles/machine-class")
+machine_class = File.exist?(class_file) ? File.read(class_file).strip : ""
+
+case machine_class
 when "work" then cask "slack"
 when "personal" then cask "steam"
 end
