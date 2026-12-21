@@ -1,2 +1,0 @@
-# dotfiles-core
-Dotfiles tooling
