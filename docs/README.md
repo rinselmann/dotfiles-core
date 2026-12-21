@@ -4,4 +4,6 @@ Dotfiles tooling: a bare repo in `~/.dotfiles.git` with `$HOME` as its work tree
 
 How it works, what a config repo provides, and how to change core: [`.config/dotfiles/README.md`](../.config/dotfiles/README.md).
 
+To update a config repo to the latest core, run `dotfiles-core-update` on one of its machines, then `dotfiles push`. Other machines pick it up with `dotfiles-install`. Details: [Changing core and updating dotfiles repos](../.config/dotfiles/README.md#changing-core-and-updating-dotfiles-repos).
+
 This README lives in `docs/` rather than the root so that core never adds a root file that would collide with a config repo's own `README.md`.

@@ -63,11 +63,58 @@ Core owns these files, and nothing else:
 
 The dotfiles repo owns everything else, including `README.md`, `.gitignore` and everything under `.config/dotfiles/` that isn't listed above. **Never edit a core-owned file in a dotfiles repo.** Change dotfiles-core instead, then merge it. Because no file is owned by both, merges never conflict.
 
-## Changing core
+## Changing core and updating dotfiles repos
 
-1. Make the change in a clone of dotfiles-core (through a pull request), and run `.config/dotfiles/test --fixture .github/fixture`.
-2. On one machine per dotfiles repo, run `dotfiles-core-update`, check the merge, and run `dotfiles push`.
-3. Other machines pick it up with `dotfiles-install`.
+### 1. Change dotfiles-core
+
+Make the change in a clone of dotfiles-core, run `.config/dotfiles/test --fixture .github/fixture`, and merge it into `main` through a pull request. CI runs the same test on Ubuntu and macOS.
+
+### 2. Merge it into each dotfiles repo
+
+On one machine per dotfiles repo, run:
+
+```
+dotfiles-core-update          # or dotfiles-core-update <ref> for a branch, tag or commit
+```
+
+`dotfiles-core-update` does the following:
+1. adds the `core` remote if it's missing
+2. fetches core's `main` (or the given ref)
+3. merges it with `--no-ff`, as "Merge dotfiles-core <sha>"
+4. runs `test` against the result
+
+If the repo already has that commit, it says so and changes nothing. It never pushes.
+
+When it reports that the tests pass, check the merge (`dotfiles log --stat -1`) and push it:
+
+```
+dotfiles push
+```
+
+To author the merge with a different identity than the machine's git config, for example when the dotfiles repo is under another account, set it for that one command:
+
+```
+GIT_AUTHOR_EMAIL=<email> GIT_COMMITTER_EMAIL=<email> dotfiles-core-update
+```
+
+If the merge stops with conflicts, they are on core-owned files that were edited in the dotfiles repo. Take core's version with `dotfiles checkout --theirs -- <path>`, then `dotfiles commit`. If the tests fail, `dotfiles reset --hard ORIG_HEAD` undoes the merge.
+
+### 3. Update the other machines
+
+Each other machine that uses the dotfiles repo picks up the change with:
+
+```
+dotfiles-install
+```
+
+Then open a new shell if `shell.sh` changed.
+
+### Keep core's history in dotfiles repos
+
+A dotfiles repo stays a fork of core only while core's commits are in its history.
+
+- **Pull requests:** when a change to a dotfiles repo goes through a pull request and includes a core merge, merge it with **"Create a merge commit"**. A squash or rebase drops core's history. You can turn those two options off in the repo's settings.
+- **If it was dropped anyway:** `git merge-base --is-ancestor core/main HEAD` fails. Run `dotfiles-core-update` again: core's files already match, so the merge changes no files and only restores the history. Push it.
 
 ## Making a repo a fork of core
 
