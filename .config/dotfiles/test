@@ -8,7 +8,7 @@
 #
 # For each OS the repo has a sparse list for, with software installs skipped, it checks that:
 # a fresh install checks out exactly the selected files and moves an untracked file in the way
-# aside, settings.json is the merge of its layers, a rerun changes nothing, --check reports
+# aside, settings.json is the merge of its layers (also after the class changes), a rerun changes nothing, --check reports
 # no drift, and --class saves the machine class, which later runs keep. On macOS the installer runs under /bin/bash (3.2), like on a new Mac.
 set -euo pipefail
 
@@ -70,11 +70,29 @@ selected() {
     done < <(git --git-dir="$remote" ls-tree -r --name-only main)
 }
 
+# Without the caller's machine class, which the installer would otherwise save.
 run_installer() {
     local home=$1 os=$2
     shift 2
-    HOME=$home DOTFILES_OS=$os DOTFILES_SKIP_SOFTWARE=1 DOTFILES_REPO="file://$remote" \
+    env -u DOTFILES_MACHINE_CLASS HOME="$home" DOTFILES_OS=$os DOTFILES_SKIP_SOFTWARE=1 DOTFILES_REPO="file://$remote" \
         "$installer_bash" "$installer" "$@"
+}
+
+# settings.json in home $1 for OS $2 and class $3 (may be empty) is the merge of its layers.
+check_settings() {
+    local dir=$1/.claude os=$2 class=$3 name want
+    local what="settings.json is the merge of its layers for class '${class:-none}'"
+    [[ -f $dir/settings.base.json ]] || return 0
+    want=$(jq -S . "$dir/settings.base.json")
+    for name in "$os" ${class:+"$class" "$os.$class"}; do
+        [[ -f $dir/settings.$name.json ]] || continue
+        want=$(echo "$want" | jq -S -s '.[0] * .[1]' - "$dir/settings.$name.json")
+    done
+    if [[ -f $dir/settings.json && $(jq -S . "$dir/settings.json") == "$want" ]]; then
+        pass "$what"
+    else
+        fail "$what"
+    fi
 }
 
 oses=$(git --git-dir="$remote" ls-tree --name-only main .config/dotfiles/sparse/ | sed 's|.*/||' | grep -vx common || true)
@@ -115,15 +133,7 @@ for os in $oses; do
     done < "$tmp/all"
     if ((missing + extra == 0)); then pass "checked out exactly the $(wc -l < "$tmp/selected-$os" | tr -d ' ') selected files"; else fail "checked-out files match sparse/common + sparse/$os"; fi
 
-    base=$home/.claude/settings.base.json layer=$home/.claude/settings.$os.json
-    if [[ -f $base ]]; then
-        if [[ -f $layer ]]; then want=$(jq -S -s '.[0] * .[1]' "$base" "$layer"); else want=$(jq -S . "$base"); fi
-        if [[ -f $home/.claude/settings.json && $(jq -S . "$home/.claude/settings.json") == "$want" ]]; then
-            pass "settings.json is the merge of its layers"
-        else
-            fail "settings.json is the merge of its layers"
-        fi
-    fi
+    check_settings "$home" "$os" ""
 
     if run_installer "$home" "$os" > "$tmp/run2" 2>&1 && grep -q "Done: already up to date." "$tmp/run2"; then
         pass "rerun changes nothing"
@@ -144,6 +154,7 @@ for os in $oses; do
     else
         fail "--class work saves the class"; sed 's/^/        /' "$tmp/class1"
     fi
+    check_settings "$home" "$os" work
 
     if run_installer "$home" "$os" > "$tmp/class2" 2>&1 && grep -q "Done: already up to date." "$tmp/class2" &&
         [[ $(saved_class) == work ]]; then
@@ -166,11 +177,18 @@ for os in $oses; do
     else
         fail "--class=personal changes the class"; sed 's/^/        /' "$tmp/class3"
     fi
+    check_settings "$home" "$os" personal
 
     if ! run_installer "$home" "$os" --class 'a b' > "$tmp/class4" 2>&1 && [[ $(saved_class) == personal ]]; then
         pass "an invalid class is refused"
     else
         fail "an invalid class is refused"; sed 's/^/        /' "$tmp/class4"
+    fi
+
+    if ! run_installer "$home" "$os" --class local > "$tmp/class5" 2>&1 && [[ $(saved_class) == personal ]]; then
+        pass "a reserved class name is refused"
+    else
+        fail "a reserved class name is refused"; sed 's/^/        /' "$tmp/class5"
     fi
 done
 

@@ -1,4 +1,5 @@
 {
   "theme": "auto",
+  "effortLevel": "high",
   "sandbox": { "enabled": false }
 }

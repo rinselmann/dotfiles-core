@@ -54,9 +54,14 @@ backup_dir=""
 changed() { changes+=("$1"); echo "  $1"; }
 report() { echo "drift: $1"; drift=1; }
 
-valid_class() { [[ $1 =~ ^[A-Za-z0-9_-]+$ ]]; }
+# The reserved names would collide with other Claude settings files, such as settings.local.json.
+valid_class() {
+    case $1 in base | common | local | macos | linux) return 1 ;; esac
+    [[ $1 =~ ^[A-Za-z0-9_-]+$ ]]
+}
+class_rule="use letters, digits, - and _ only, and not base, common, local, macos or linux"
 [[ -z $class_arg ]] || valid_class "$class_arg" \
-    || die "invalid --class '$class_arg': use letters, digits, - and _ only"
+    || die "invalid --class '$class_arg': $class_rule"
 
 # --- Repo and work tree ---------------------------------------------------------
 
@@ -193,25 +198,40 @@ software_linux() {
     fi
 }
 
-# .config/dotfiles/claude-plugins.<os>: tab-separated marketplace, source, plugin.
+# Suffixes of the optional Claude config files for this machine, from least to most specific:
+# .<os>, then with a machine class .<class> and .<os>.<class>.
+layer_suffixes() {
+    echo ".$os"
+    [[ -z $DOTFILES_MACHINE_CLASS ]] || printf '%s\n' ".$DOTFILES_MACHINE_CLASS" ".$os.$DOTFILES_MACHINE_CLASS"
+}
+
+# The plugins in .config/dotfiles/claude-plugins and in claude-plugins<suffix> for each suffix above.
+# Tab-separated marketplace, source, plugin.
 claude_plugins() {
-    local file=$conf/claude-plugins.$os marketplace source plugin
-    [[ -f $file ]] || return 0
+    local file suffix marketplace source plugin
+    local -a files=()
+    [[ -f $conf/claude-plugins ]] && files+=("$conf/claude-plugins")
+    for suffix in $(layer_suffixes); do
+        [[ -f $conf/claude-plugins$suffix ]] && files+=("$conf/claude-plugins$suffix")
+    done
+    ((${#files[@]})) || return 0
     if ! command -v claude >/dev/null; then
         todo+=("install Claude Code (https://docs.claude.com/en/docs/claude-code/setup), then dotfiles-install again for its plugins")
         return 0
     fi
-    while IFS=$'\t' read -r marketplace source plugin; do
-        [[ -z $marketplace || $marketplace == \#* ]] && continue
-        if ! claude plugin marketplace list 2>/dev/null | grep -qF "❯ $marketplace"; then
-            claude plugin marketplace add "$source" >/dev/null
-            changed "added Claude marketplace $marketplace"
-        fi
-        if ! claude plugin list 2>/dev/null | grep -qF "❯ $plugin@$marketplace"; then
-            claude plugin install "$plugin@$marketplace" >/dev/null
-            changed "installed Claude plugin $plugin@$marketplace"
-        fi
-    done < "$file"
+    for file in "${files[@]}"; do
+        while IFS=$'\t' read -r marketplace source plugin; do
+            [[ -z $marketplace || $marketplace == \#* ]] && continue
+            if ! claude plugin marketplace list 2>/dev/null | grep -qF "❯ $marketplace"; then
+                claude plugin marketplace add "$source" >/dev/null
+                changed "added Claude marketplace $marketplace"
+            fi
+            if ! claude plugin list 2>/dev/null | grep -qF "❯ $plugin@$marketplace"; then
+                claude plugin install "$plugin@$marketplace" >/dev/null
+                changed "installed Claude plugin $plugin@$marketplace"
+            fi
+        done < "$file"
+    done
 }
 
 # --- Generated and linked files ------------------------------------------------------
@@ -228,17 +248,18 @@ link() {
     changed "linked $path"
 }
 
-# ~/.claude/settings.json = settings.base.json deep-merged with settings.<os>.json, if that exists.
+# ~/.claude/settings.json = settings.base.json deep-merged with those of settings.<os>.json,
+# settings.<class>.json and settings.<os>.<class>.json that exist. Later ones win.
 claude_settings() {
-    local base=$HOME/.claude/settings.base.json layer=$HOME/.claude/settings.$os.json
-    local live=$HOME/.claude/settings.json generated layers=settings.base.json
-    [[ -f $base ]] || return 0
-    if [[ -f $layer ]]; then
-        generated=$(jq -S -s '.[0] * .[1]' "$base" "$layer")
-        layers+=" + settings.$os.json"
-    else
-        generated=$(jq -S . "$base")
-    fi
+    local dir=$HOME/.claude live=$HOME/.claude/settings.json generated suffix layers=settings.base.json
+    local -a files=("$dir/settings.base.json")
+    [[ -f ${files[0]} ]] || return 0
+    for suffix in $(layer_suffixes); do
+        [[ -f $dir/settings$suffix.json ]] || continue
+        files+=("$dir/settings$suffix.json")
+        layers+=" + settings$suffix.json"
+    done
+    generated=$(jq -S -s 'reduce .[] as $layer ({}; . * $layer)' "${files[@]}")
     [[ -f $live && $(jq -S . "$live") == "$generated" ]] && return 0
     if ((check)); then
         report "$live differs from $layers; copy the change into a layer, then run dotfiles-install"
@@ -261,13 +282,14 @@ generated_files() {
 
 # The machine's class (such as work or personal) is --class, else the saved
 # ~/.config/dotfiles/machine-class, else $DOTFILES_MACHINE_CLASS. It is saved when it changes, and
-# exported as DOTFILES_MACHINE_CLASS for the Brewfile and the hooks. No class is fine: it is empty.
+# exported as DOTFILES_MACHINE_CLASS for the hooks. It also selects Claude settings and plugins (see
+# layer_suffixes). No class is fine: it is empty.
 machine_class() {
     local file=$conf/machine-class saved="" class
     [[ -f $file ]] && saved=$(cat "$file")
     class=${class_arg:-${saved:-${DOTFILES_MACHINE_CLASS:-}}}
     if [[ -n $class && $class != "$saved" ]]; then
-        valid_class "$class" || die "invalid machine class '$class': use letters, digits, - and _ only"
+        valid_class "$class" || die "invalid machine class '$class': $class_rule"
         if ((check)); then
             report "machine class is '${saved:-none}', not '$class'"
         else

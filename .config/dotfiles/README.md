@@ -9,7 +9,7 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
 - **Installer.** `.config/dotfiles/install` sets up or updates a machine and is safe to rerun. It:
   - checks out the sparse files, moving any untracked file in the way to `~/.dotfiles-backup/<time>/`
   - installs software: Homebrew, nvm and `~/Brewfile` on macOS; `jq` and `.config/dotfiles/apt-packages` on Linux
-  - installs the Claude plugins in `.config/dotfiles/claude-plugins.<os>`
+  - installs the Claude plugins listed for the machine's OS and [class](#machine-class)
   - writes the generated and linked files below
   - runs the repo's hooks, then lists what is left to do by hand
 
@@ -33,8 +33,8 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
 | What | Where | Required |
 |---|---|---|
 | sparse lists | `.config/dotfiles/sparse/common` (must include `/.config/dotfiles/`), `sparse/<os>` | `common` + one per supported OS |
-| Claude settings | `.claude/settings.base.json`, `.claude/settings.<os>.json` | optional; `settings.json` is generated only if the base exists, and an OS layer is optional |
-| Claude plugins | `.config/dotfiles/claude-plugins.<os>`: tab-separated marketplace, source, plugin | optional |
+| Claude settings | `.claude/settings.base.json` and its [layers](#claude-settings-and-plugins) | optional; `settings.json` is generated only if the base exists, and every layer is optional |
+| Claude plugins | `.config/dotfiles/claude-plugins` and its [layers](#claude-settings-and-plugins): tab-separated marketplace, source, plugin | optional |
 | packages | `~/Brewfile` (macOS), `.config/dotfiles/apt-packages`, one per line (Linux) | optional |
 | git per OS | `.config/git/<os>.gitconfig`, linked to `~/.config/git/os.gitconfig` for `.gitconfig` to include | optional |
 | extra steps | `.config/dotfiles/hooks/common/*.sh`, `hooks/<os>/*.sh` | optional |
@@ -42,8 +42,22 @@ The tooling shared by my dotfiles repos. Each dotfiles repo is a git-level fork 
 
 ## Generated and linked files
 
-- `~/.claude/settings.json` is `.claude/settings.base.json` deep-merged with `settings.<os>.json`. Don't edit it in place: edit a layer and run `dotfiles-install`. `--check` shows when Claude has rewritten it.
+- `~/.claude/settings.json` is `.claude/settings.base.json` deep-merged with its [layers](#claude-settings-and-plugins). Don't edit it in place: edit a layer and run `dotfiles-install`. `--check` shows when Claude has rewritten it.
 - `~/.config/git/os.gitconfig` links to `~/.config/git/<os>.gitconfig` when that file exists.
+
+## Claude settings and plugins
+
+Both can vary by OS, by [machine class](#machine-class), and by the two together. The file name says which machines a file applies to. For example, on a Mac with the class `work`:
+
+| Applies to | Settings, in `.claude/` | Plugins, in `.config/dotfiles/` |
+|---|---|---|
+| every machine | `settings.base.json` | `claude-plugins` |
+| an OS | `settings.macos.json` | `claude-plugins.macos` |
+| a class | `settings.work.json` | `claude-plugins.work` |
+| an OS and class | `settings.macos.work.json` | `claude-plugins.macos.work` |
+
+- **Settings** are merged in that order, and later files win. Objects merge deeply, but an array (such as `permissions.allow`) replaces the earlier one. List each file in `sparse/common` or `sparse/<os>`, or it won't be checked out. A class file is checked out on machines of every class, and only used on its own.
+- **Plugins** add up: the installer installs those in every file that applies. `settings.json` is regenerated afterwards, so also enable each plugin under `enabledPlugins` in a settings file that applies to the same machines. Changing class doesn't uninstall plugins.
 
 ## Machine class
 
@@ -53,9 +67,9 @@ A machine can have a class, an arbitrary name such as `work` or `personal`, so t
 dotfiles-install --class work
 ```
 
-The installer saves it in `~/.config/dotfiles/machine-class` (untracked, so local to the machine), and later runs use it without the flag. It takes the class from `--class`, else that file, else `$DOTFILES_MACHINE_CLASS`. A class is letters, digits, `-` and `_`. With no class, the variable is empty. To change it, run `--class` again; to remove it, delete the file.
+The installer saves it in `~/.config/dotfiles/machine-class` (untracked, so local to the machine), and later runs use it without the flag. It takes the class from `--class`, else that file, else `$DOTFILES_MACHINE_CLASS`. A class is letters, digits, `-` and `_`, and can't be `base`, `common`, `local`, `macos` or `linux`, which would collide with other Claude settings files. With no class, the variable is empty. To change it, run `--class` again; to remove it, delete the file.
 
-The installer exports it as `DOTFILES_MACHINE_CLASS` to the hooks, and `shell.sh` exports it in every shell.
+The class selects [Claude settings and plugins](#claude-settings-and-plugins). The installer also exports it as `DOTFILES_MACHINE_CLASS` to the hooks, and `shell.sh` exports it in every shell.
 
 A `Brewfile` can't use that variable: Homebrew drops every environment variable that doesn't start with `HOMEBREW_` before it reads one. Read the file instead, which also works when `brew bundle` is run by hand:
 
@@ -165,9 +179,9 @@ The first merge uses `--allow-unrelated-histories`. Any conflicts are on core-ow
 The test runs in throwaway home folders, once for each OS the repo has a sparse list for, with software installs skipped. It checks that:
 - the checked-out files are exactly the selected ones
 - an untracked file in the way is moved aside
-- `settings.json` is the merge of its layers
+- `settings.json` is the merge of its layers, with no class and after changing class
 - a rerun changes nothing
 - `--check` reports no drift
-- `--class` saves the machine class, a rerun keeps it, `--check` reports a different one, and an invalid one is refused
+- `--class` saves the machine class, a rerun keeps it, `--check` reports a different one, and an invalid or reserved one is refused
 
 On macOS it uses `/bin/bash` (3.2), as on a new Mac.
