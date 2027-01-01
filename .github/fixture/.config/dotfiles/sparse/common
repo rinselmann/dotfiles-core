@@ -1,3 +1,4 @@
 /.config/dotfiles/
 /.example-common
 /.claude/settings.base.json
+/.claude/settings.work.json
